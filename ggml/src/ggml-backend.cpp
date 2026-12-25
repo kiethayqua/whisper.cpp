@@ -1476,6 +1476,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
     sched->splits_capacity = initial_splits_capacity;
 
+    // the context buffer alone takes tens of MB, which 32-bit phones often cannot provide
+    if (!sched->hash_set.keys || !sched->hash_set.used || !sched->hv_tensor_backend_ids || !sched->hv_tensor_copies ||
+        !sched->node_backend_ids || !sched->leaf_backend_ids || !sched->prev_node_backend_ids || !sched->prev_leaf_backend_ids ||
+        !sched->context_buffer || !sched->splits) {
+        GGML_LOG_ERROR("%s: failed to allocate the scheduler\n", __func__);
+        ggml_backend_sched_free(sched);
+        return NULL;
+    }
+
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);

@@ -589,6 +589,9 @@ static bool whisper_sched_graph_init(struct whisper_sched & allocr, std::vector<
     auto & meta  = allocr.meta;
 
     sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), WHISPER_MAX_NODES, false, true);
+    if (!sched) {
+        return false;
+    }
 
     meta.resize(ggml_tensor_overhead()*WHISPER_MAX_NODES + ggml_graph_overhead());
 
@@ -895,7 +898,7 @@ struct whisper_state {
 
     whisper_mel mel;
 
-    whisper_batch batch;
+    whisper_batch batch = {}; // whisper_free_state() frees it even when it was never initialized
 
     whisper_decoder decoders[WHISPER_MAX_DECODERS];
 
@@ -1044,6 +1047,7 @@ static bool whisper_kv_cache_init(
 
 static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
     ggml_backend_buffer_free(cache.buffer);
+    cache.buffer = nullptr;
 }
 
 static bool whisper_kv_cache_find_slot(
@@ -1880,6 +1884,9 @@ static bool whisper_model_load(struct whisper_model_loader * loader, whisper_con
 
             size_t size_main = ggml_backend_buffer_get_size(buf);
             WHISPER_LOG_INFO("%s: %12s total size = %8.2f MB\n", __func__, ggml_backend_buffer_name(buf), size_main / 1e6);
+        } else {
+            WHISPER_LOG_ERROR("%s: failed to allocate the model buffer\n", __func__);
+            return false;
         }
     }
 
@@ -3394,9 +3401,8 @@ static std::string whisper_openvino_get_path_cache(std::string path_bin) {
 }
 #endif
 
-struct whisper_state * whisper_init_state(whisper_context * ctx) {
-    whisper_state * state = new whisper_state;
-
+// frees the state and returns nullptr on failure, but can also throw std::bad_alloc
+static struct whisper_state * whisper_init_state_impl(whisper_context * ctx, whisper_state * state) {
     state->backends = whisper_backend_init(ctx->params);
     if (state->backends.empty()) {
         WHISPER_LOG_ERROR("%s: whisper_backend_init() failed\n", __func__);
@@ -3478,7 +3484,8 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 #endif
 
-    state->logits.reserve(ctx->vocab.n_vocab * ctx->model.hparams.n_text_ctx);
+    // state->logits grows on demand: reserving n_vocab*n_text_ctx floats up front takes
+    // 93 MB of contiguous memory, which 32-bit phones often cannot provide
 
     state->batch = whisper_batch_init(ctx->model.hparams.n_text_ctx, WHISPER_MAX_DECODERS);
 
@@ -3565,6 +3572,20 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 
     return state;
+}
+
+struct whisper_state * whisper_init_state(whisper_context * ctx) {
+    whisper_state * state = nullptr;
+
+    // the callers are C code, where an uncaught exception ends the process
+    try {
+        state = new whisper_state;
+        return whisper_init_state_impl(ctx, state);
+    } catch (...) {
+        WHISPER_LOG_ERROR("%s: out of memory\n", __func__);
+        whisper_free_state(state);
+        return nullptr;
+    }
 }
 
 int whisper_ctx_init_openvino_encoder_with_state(
@@ -3743,10 +3764,17 @@ struct whisper_context * whisper_init_with_params_no_state(struct whisper_model_
     whisper_context * ctx = new whisper_context;
     ctx->params = params;
 
-    if (!whisper_model_load(loader, *ctx)) {
+    bool loaded = false;
+    try {
+        loaded = whisper_model_load(loader, *ctx);
+    } catch (...) {
+        WHISPER_LOG_ERROR("%s: out of memory\n", __func__);
+    }
+
+    if (!loaded) {
         loader->close(loader->context);
         WHISPER_LOG_ERROR("%s: failed to load model\n", __func__);
-        delete ctx;
+        whisper_free(ctx);
         return nullptr;
     }
 
@@ -7737,7 +7765,12 @@ int whisper_full(
         samples = vad_samples.data();
         n_samples = vad_samples.size();
     }
-    return whisper_full_with_state(ctx, ctx->state, params, samples, n_samples);
+    try {
+        return whisper_full_with_state(ctx, ctx->state, params, samples, n_samples);
+    } catch (...) {
+        WHISPER_LOG_ERROR("%s: out of memory\n", __func__);
+        return -10;
+    }
 }
 
 int whisper_full_parallel(
